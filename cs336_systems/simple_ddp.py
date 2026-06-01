@@ -10,6 +10,11 @@ def sync_device():
         torch.cuda.synchronize()
 
 
+def log_rank0(rank, message):
+    if rank == 0:
+        print(message, flush=True)
+
+
 class DDP(torch.nn.Module):
     def __init__(self, module: torch.nn.Module):
         super().__init__()
@@ -62,8 +67,11 @@ def ddp_worker(rank, world_size, epoch, measure=False):
     from cs336_basics.model import BasicsTransformerLM
 
     setup(rank, world_size)
+    phase = "benchmark" if measure else "warmup"
+    log_rank0(rank, f"[simple_ddp] {phase}: process group initialized, world_size={world_size}")
 
     try:
+        log_rank0(rank, f"[simple_ddp] {phase}: building model")
         model = BasicsTransformerLM(vocab_size=10000,
                                     d_model=1024,
                                     d_ff=4096,
@@ -73,8 +81,10 @@ def ddp_worker(rank, world_size, epoch, measure=False):
 
         device = f"cuda:{rank}"
 
+        log_rank0(rank, f"[simple_ddp] {phase}: moving model to {device}")
         model.to(device)
         model = DDP(model)
+        log_rank0(rank, f"[simple_ddp] {phase}: parameters broadcast")
 
         optim = optimizer.AdamW(model.parameters())
 
@@ -86,7 +96,8 @@ def ddp_worker(rank, world_size, epoch, measure=False):
             sync_device()
             train_start = time.perf_counter()
 
-        for _ in range(0, epoch):
+        log_rank0(rank, f"[simple_ddp] {phase}: starting training for {epoch} epochs")
+        for i in range(0, epoch):
             x, label = data.get_batch(arr, 4, 512, device)
             y = model(x)
             loss = nn_utils.cross_entropy(inputs=y, targets=label)
@@ -95,28 +106,32 @@ def ddp_worker(rank, world_size, epoch, measure=False):
             model.finish_gradient_synchronization()
             optim.step()
             optim.zero_grad()
+            log_rank0(rank, f"[simple_ddp] {phase}: finished epoch {i + 1}/{epoch}")
 
         if measure:
             sync_device()
             dist.barrier()
             train_time_s = time.perf_counter() - train_start
-            if rank == 0:
-                print(
-                    "[simple_ddp] "
-                    f"benchmark_epoch={epoch}, "
-                    f"train_time={train_time_s:.3f} s, "
-                    f"avg_iter={train_time_s / epoch * 1000:.3f} ms"
-                )
+            log_rank0(
+                rank,
+                "[simple_ddp] "
+                f"benchmark_epoch={epoch}, "
+                f"train_time={train_time_s:.3f} s, "
+                f"avg_iter={train_time_s / epoch * 1000:.3f} ms",
+            )
 
+        log_rank0(rank, f"[simple_ddp] {phase}: waiting at final barrier")
         dist.barrier()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+        log_rank0(rank, f"[simple_ddp] {phase}: process group destroyed")
 
 
 def run(warmup_epoch=5, benchmark_epoch=20):
 
     gpus = torch.cuda.device_count()
+    print(f"[simple_ddp] launching warmup: epochs={warmup_epoch}, gpus={gpus}", flush=True)
 
     mp.spawn(
         ddp_worker,
@@ -125,12 +140,14 @@ def run(warmup_epoch=5, benchmark_epoch=20):
         join=True
     )
 
+    print(f"[simple_ddp] launching benchmark: epochs={benchmark_epoch}, gpus={gpus}", flush=True)
     mp.spawn(
         ddp_worker,
         args=(gpus, benchmark_epoch, True),
         nprocs=gpus,
         join=True
     )
+    print("[simple_ddp] run complete", flush=True)
 
 if __name__ == "__main__":
     run()
