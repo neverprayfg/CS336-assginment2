@@ -1,0 +1,6 @@
+rning: No device id is provided via `init_process_group` or `barrier `. Using the current device set by the user. 
+  warnings.warn(  # warn only once
+         1 |        0.187 |           5.217
+        10 |        1.524 |           6.408
+       100 |       14.712 |           6.638
+      1024 |      147.666 |           6.772
