@@ -15,6 +15,33 @@ def log_rank0(rank, message):
         print(message, flush=True)
 
 
+def get_model_config():
+    model_size = os.environ.get("DDP_MODEL_SIZE", "small").lower()
+    configs = {
+        "small": {
+            "vocab_size": 10000,
+            "d_model": 512,
+            "d_ff": 2048,
+            "num_layers": 12,
+            "num_heads": 8,
+            "context_length": 256,
+            "batch_size": 4,
+        },
+        "xl": {
+            "vocab_size": 10000,
+            "d_model": 1024,
+            "d_ff": 4096,
+            "num_layers": 24,
+            "num_heads": 16,
+            "context_length": 512,
+            "batch_size": 4,
+        },
+    }
+    if model_size not in configs:
+        raise ValueError(f"Unknown DDP_MODEL_SIZE={model_size}. Expected one of {sorted(configs)}.")
+    return configs[model_size]
+
+
 class DDP(torch.nn.Module):
     def __init__(self, module: torch.nn.Module):
         super().__init__()
@@ -71,13 +98,21 @@ def ddp_worker(rank, world_size, epoch, measure=False):
     log_rank0(rank, f"[simple_ddp] {phase}: process group initialized, world_size={world_size}")
 
     try:
+        config = get_model_config()
         log_rank0(rank, f"[simple_ddp] {phase}: building model")
-        model = BasicsTransformerLM(vocab_size=10000,
-                                    d_model=1024,
-                                    d_ff=4096,
-                                    num_layers=24,
-                                    num_heads=16,
-                                    context_length=512)
+        log_rank0(rank, f"[simple_ddp] {phase}: config={config}")
+        model = BasicsTransformerLM(vocab_size=config["vocab_size"],
+                                    d_model=config["d_model"],
+                                    d_ff=config["d_ff"],
+                                    num_layers=config["num_layers"],
+                                    num_heads=config["num_heads"],
+                                    context_length=config["context_length"])
+        num_params = sum(p.numel() for p in model.parameters())
+        log_rank0(
+            rank,
+            f"[simple_ddp] {phase}: params={num_params / 1e6:.2f}M, "
+            f"flat_grad_size={num_params * 4 / 1024**2:.1f} MiB",
+        )
 
         device = f"cuda:{rank}"
 
@@ -88,7 +123,7 @@ def ddp_worker(rank, world_size, epoch, measure=False):
 
         optim = optimizer.AdamW(model.parameters())
 
-        arr = np.random.randint(0, 10000, size=600)
+        arr = np.random.randint(0, config["vocab_size"], size=config["context_length"] + 100)
 
         # 分布式训练开始
         if measure:
@@ -98,7 +133,7 @@ def ddp_worker(rank, world_size, epoch, measure=False):
 
         log_rank0(rank, f"[simple_ddp] {phase}: starting training for {epoch} epochs")
         for i in range(0, epoch):
-            x, label = data.get_batch(arr, 4, 512, device)
+            x, label = data.get_batch(arr, config["batch_size"], config["context_length"], device)
             y = model(x)
             loss = nn_utils.cross_entropy(inputs=y, targets=label)
             loss.backward()
